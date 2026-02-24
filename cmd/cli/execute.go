@@ -7,12 +7,29 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/mkafonso/dependabot/source/audit"
 	"github.com/mkafonso/dependabot/source/manager"
 	"github.com/mkafonso/dependabot/source/output"
 	"github.com/mkafonso/dependabot/source/updates"
 )
+
+func startSpinner(done chan bool) {
+	frames := []string{"|", "/", "-", "\\"}
+	i := 0
+	for {
+		select {
+		case <-done:
+			fmt.Print("\r")
+			return
+		default:
+			fmt.Printf("\rProcessando... %s", frames[i%len(frames)])
+			time.Sleep(100 * time.Millisecond)
+			i++
+		}
+	}
+}
 
 func Execute() {
 	args := os.Args[1:]
@@ -24,7 +41,14 @@ func Execute() {
 
 	severity := normalizeSeverity(args[0])
 	mgr := manager.Detect()
+
+	done := make(chan bool)
+	go startSpinner(done)
+
 	result := audit.Run(mgr, severity)
+
+	done <- true
+	fmt.Println("\rAuditoria concluída!")
 
 	vulnPkgs := audit.ExtractPackages(result)
 
@@ -39,7 +63,6 @@ func Execute() {
 		output.Render(pkg.Name, pkg.Version, update)
 	}
 
-	// Pergunta se o usuário quer resolver os alertas
 	fmt.Print("\nDeseja tentar atualizar automaticamente os pacotes vulneráveis? (s/N): ")
 	reader := bufio.NewReader(os.Stdin)
 	resp, _ := reader.ReadString('\n')
@@ -49,7 +72,6 @@ func Execute() {
 		return
 	}
 
-	// Lê package.json
 	pkgFile := "package.json"
 	data, err := os.ReadFile(pkgFile)
 	if err != nil {
@@ -63,7 +85,6 @@ func Execute() {
 		return
 	}
 
-	// Cria ou atualiza a seção de overrides/resolutions
 	key := "overrides"
 	if mgr == manager.YARN {
 		key = "resolutions"
@@ -74,11 +95,11 @@ func Execute() {
 		pkgJSON[key] = overrides
 	}
 
-	// Atualiza pacotes
 	for _, pkg := range vulnPkgs {
 		update := updates.Check(pkg.Name, pkg.Version)
 
 		if update.Strategy == "update seguro" && update.Latest != "" && update.Latest != "desconhecida" {
+			fmt.Printf("✅ Atualizando %s para %s...\n", pkg.Name, update.Latest)
 			installPackage(mgr, pkg.Name, update.Latest)
 		} else if update.Strategy != "update seguro" {
 			fmt.Printf("⚠ %s → adicionando %s no %s\n", pkg.Name, update.Latest, key)
@@ -86,14 +107,17 @@ func Execute() {
 		}
 	}
 
-	// Salva package.json atualizado
-	updatedData, _ := json.MarshalIndent(pkgJSON, "", "  ")
+	updatedData, err := json.MarshalIndent(pkgJSON, "", "  ")
+	if err != nil {
+		fmt.Println("Erro ao gerar package.json atualizado:", err)
+		return
+	}
 	if err := os.WriteFile(pkgFile, updatedData, 0644); err != nil {
 		fmt.Println("Erro ao salvar package.json:", err)
 		return
 	}
 
-	// Instala dependências
+	fmt.Println("\nInstalando dependências...")
 	var installCmd *exec.Cmd
 	if mgr == manager.NPM {
 		installCmd = exec.Command("npm", "install")
@@ -102,7 +126,10 @@ func Execute() {
 	}
 	installCmd.Stdout = os.Stdout
 	installCmd.Stderr = os.Stderr
-	installCmd.Run()
+	if err := installCmd.Run(); err != nil {
+		fmt.Println("Erro ao instalar dependências:", err)
+		return
+	}
 
 	output.Info("Dependências atualizadas com sucesso!")
 }
@@ -120,9 +147,9 @@ func installPackage(mgr manager.Manager, pkgName, version string) {
 	var cmd *exec.Cmd
 	switch mgr {
 	case manager.NPM:
-		cmd = exec.Command("npm", "install", fmt.Sprintf("%s@%s", pkgName, version))
+		cmd = exec.Command("npm", "install", fmt.Sprintf("%s@%s", pkgName, version), "--force")
 	case manager.YARN:
-		cmd = exec.Command("yarn", "add", fmt.Sprintf("%s@%s", pkgName, version))
+		cmd = exec.Command("yarn", "add", fmt.Sprintf("%s@%s", pkgName, version), "--force")
 	default:
 		output.Info("Gerenciador de pacotes não suportado")
 		return
@@ -131,8 +158,8 @@ func installPackage(mgr manager.Manager, pkgName, version string) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		fmt.Printf("Falha ao atualizar %s: %v\n", pkgName, err)
+		fmt.Printf("❌ Falha ao atualizar %s: %v\n", pkgName, err)
 	} else {
-		fmt.Printf("Atualizado %s para %s\n", pkgName, version)
+		fmt.Printf("✅ Atualizado %s para %s\n", pkgName, version)
 	}
 }
